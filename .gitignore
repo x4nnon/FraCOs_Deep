@@ -1,0 +1,12 @@
+vae_train_dataset_pre.p
+utils/vae_train_dataset_pre.p
+wandb
+fracos_clusters
+trajectories
+trained_agents
+runs
+vae_models
+Ramesh_maze_data.csv
+ICLR_rebuttal_copy
+ICLR_rebuttal_copy_reduced
+cleanrl

@@ -1,0 +1,7 @@
+fracos_clusters
+wandb
+trajectories
+vae_models
+trained_agents
+runs
+__pycache__
