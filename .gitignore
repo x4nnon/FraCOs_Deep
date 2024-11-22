@@ -10,3 +10,5 @@ Ramesh_maze_data.csv
 ICLR_rebuttal_copy
 ICLR_rebuttal_copy_reduced
 cleanrl
+__pychache__
+.ipynb_checkpoints
