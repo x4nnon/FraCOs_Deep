@@ -359,7 +359,7 @@ def gen_trajs(args):
                         action, _, _, _ = agent.get_action_and_value(next_obs, next_obs_np_flat, max_dict=False)
                     else:
                         action, _, _, _ = agent.get_action_and_value(next_obs, next_obs_np_flat)
-                    action = torch.tensor([action.item()], device='cuda:0')
+                    action = torch.tensor([action.item()], device=device)
                     next_obs_cpu = next_obs.cpu()
                     traj.append([next_obs_cpu.numpy()[0], [action.item()]])
                     

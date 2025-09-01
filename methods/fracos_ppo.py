@@ -7,14 +7,19 @@ from dataclasses import dataclass
 from datetime import datetime
 import sys
 
-sys.path.append("/home/x4nno/Documents/PhD/MetaGridEnv/MetaGridEnv")
-sys.path.append("/home/x4nno/Documents/PhD/FRACOs_a")
+# sys.path.append("/home/x4nno/Documents/PhD/MetaGridEnv/MetaGridEnv")
+# sys.path.append("/home/x4nno/Documents/PhD/FRACOs_a")
 
-# sys.path.append("/app/MetaGridEnv/MetaGridEnv")
-# sys.path.append("/app/FRACOs_v6_ppo_hex_only")
-sys.path.append("/home/x4nno_desktop/Documents/MetaGridEnv/MetaGridEnv")
-sys.path.append("/home/x4nno_desktop/Documents/FRACOs_a")
-sys.path.append("/app")
+# # sys.path.append("/app/MetaGridEnv/MetaGridEnv")
+# # sys.path.append("/app/FRACOs_v6_ppo_hex_only")
+# sys.path.append("/home/x4nno_desktop/Documents/MetaGridEnv/MetaGridEnv")
+# sys.path.append("/home/x4nno_desktop/Documents/FRACOs_a")
+# sys.path.append("/app")
+
+# Add project root to sys.path
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
 
 from gym import Wrapper
 import gym as gym_old # for procgen 

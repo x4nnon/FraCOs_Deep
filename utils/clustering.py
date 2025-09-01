@@ -71,6 +71,7 @@ if(torch.cuda.is_available()):
     #torch.cuda.empty_cache()
     print("Device set to : " + str(torch.cuda.get_device_name(device)))
 else:
+    device = torch.device('cpu')
     print("Device set to : cpu")
     
     
@@ -183,12 +184,24 @@ class Args:
     vae_latent_shape: int = 20
     domain_size: int = 14
     max_ep_length: int = 1000
+
+    augment_data_type: str = "GAN" # "GAN" or "SMOTE" or "NONE"
     
     
     top_only: bool = False # just to load the agent in
     resnet_features: bool = False
     
     debug: bool = False
+
+    # GAN visualization controls (for report plots)
+    plot_gan: bool = False
+    gan_plot_samples: int = 16
+    gan_umap: bool = True
+
+    # Augmentation/data-split controls
+    augment_use_full_data: bool = True
+    """If True, fit augmentation on the full real dataset (incl. held-out test) and then filter out exact test rows from the augmented set. If False, fit augmentation only on the training split."""
+
     
     
 def custom_class_weights(y):
@@ -1022,7 +1035,7 @@ def create_NN_clusters(fractures, labels, clusterer, all_possible_action_combs, 
     #         new_labels.append(l)
     
     no_label = max(clusterer.labels_) + 1
-    new_labels = clusterer.labels_
+    new_labels = list(clusterer.labels_)
     
     if args.supp_amount > 0:
         fractures, new_labels = supplement_fractures(fractures, new_labels, clusterer, 
@@ -1033,15 +1046,16 @@ def create_NN_clusters(fractures, labels, clusterer, all_possible_action_combs, 
     fractures = np.asarray(fractures)
     fractures = fractures.astype(float)
     
-    # We need to remove any cluster which has only one label?
-    unique_labels = set(new_labels)
-    num_labels = len(unique_labels)
-    
-    # labels = remove_single_occurrence_numbers(labels)
+    # Replace outliers -1 with explicit no_label id
     new_labels = [no_label if x == -1 else x for x in new_labels]
-    labels.remove(-1)
-    labels.append(no_label) # will always be at the end now.
-    cat_labels = label_indices(new_labels, labels)
+
+    # Optionally collapse singleton classes into no_label to tame tiny classes
+    counts = Counter(new_labels)
+    new_labels = [no_label if counts[lbl] == 1 else lbl for lbl in new_labels]
+    
+    # Build a stable label vocabulary (sorted) for mapping
+    label_vocab = list(np.sort(np.unique(new_labels)))
+    cat_labels = label_indices(new_labels, label_vocab)
     
     # X_train, y_train = fractures, cat_labels
     
@@ -1060,9 +1074,14 @@ def create_NN_clusters(fractures, labels, clusterer, all_possible_action_combs, 
                                                         random_state=1)
 
     # Need to remove the 0 if not using BCE loss
-    meaningful_idx = [index for index, element in enumerate(list(cat_labels)) if element != no_label]
+    # Build mask using the class index of no_label within the vocab
+    no_label_index = label_vocab.index(no_label) if no_label in label_vocab else None
+    if no_label_index is not None:
+        meaningful_idx = [index for index, element in enumerate(list(cat_labels)) if element != no_label_index]
+    else:
+        meaningful_idx = list(range(len(cat_labels)))
     meaningful_X = fractures[meaningful_idx]
-    meaningful_y = cat_labels[meaningful_idx]
+    meaningful_y = np.array(cat_labels)[meaningful_idx]
     
     print("getting weights")
     # can add this back in if going to use weights.
@@ -1075,8 +1094,8 @@ def create_NN_clusters(fractures, labels, clusterer, all_possible_action_combs, 
     class_weights=compute_class_weight(class_weight_dict,classes=np.unique(y_train),y=y_train)
     class_weights=torch.tensor(class_weights,dtype=torch.float).to(device)
     
-    model_args = [len(fractures[0]), len(set(new_labels))] # could be cat_labels
-    model_0 = torch_classifier(len(fractures[0]), len(set(new_labels))).to(device)
+    model_args = [len(fractures[0]), len(label_vocab)] # could be cat_labels
+    model_0 = torch_classifier(len(fractures[0]), len(label_vocab)).to(device)
     
     if class_weights is not None:
         loss_fn = nn.CrossEntropyLoss(weight=class_weights,reduction='mean')
@@ -1551,8 +1570,10 @@ class Discriminator(nn.Module):
         self.model = nn.Sequential(
             nn.Linear(input_dim, 256),
             nn.ReLU(),
+            nn.Dropout(p=0.2),
             nn.Linear(256, 128),
             nn.ReLU(),
+            nn.Dropout(p=0.2),
             nn.Linear(128, 1),
             nn.Sigmoid()
         )
@@ -1589,9 +1610,17 @@ def train_gan_for_class(X_minority, input_dim, label, epochs=5000, batch_size=32
         real_labels = torch.full((batch_size, 1), 0.9, device=device)  # Label smoothing
         fake_labels = torch.full((batch_size, 1), 0.1, device=device)  # Label smoothing
 
+        # Occasional label flipping to regularize D
+        if epoch % 20 == 0:
+            flip_mask = torch.rand_like(real_labels) < 0.05
+            real_labels = torch.where(flip_mask, torch.full_like(real_labels, 0.1), real_labels)
+            flip_mask = torch.rand_like(fake_labels) < 0.05
+            fake_labels = torch.where(flip_mask, torch.full_like(fake_labels, 0.9), fake_labels)
+
         # Add noise to inputs for discriminator
-        real_samples = real_samples + 0.05 * torch.randn(real_samples.size())  # Add noise to real samples
-        fake_samples = fake_samples + 0.05 * torch.randn(fake_samples.size(), device=device)  # Add noise to fake samples
+        noise_std = max(0.05 * (1.0 - epoch / epochs), 0.01)
+        real_samples = real_samples + noise_std * torch.randn(real_samples.size())  # Add noise to real samples
+        fake_samples = fake_samples + noise_std * torch.randn(fake_samples.size(), device=device)  # Add noise to fake samples
 
         real_samples = real_samples.to(device)
         fake_samples = fake_samples.to(device)
@@ -1613,10 +1642,14 @@ def train_gan_for_class(X_minority, input_dim, label, epochs=5000, batch_size=32
             discriminator_acc = 0.5 * (real_acc + fake_acc)  # Average accuracy for real and fake samples
 
         # Train the generator more frequently to catch up with the discriminator
-        for _ in range(1):  # Train generator twice for each discriminator update
+        n_g_steps = 3
+        for _ in range(n_g_steps):
             optimizer_G.zero_grad()
-            g_loss = criterion(discriminator(fake_samples), real_labels)  # Generator wants discriminator to output 1
-            g_loss.backward()  # Retain the graph to avoid freeing it
+            # Recompute fresh fake samples to avoid backprop through the same graph twice
+            noise_g = torch.randn(batch_size, 100, device=device)
+            fake_samples_g = generator(noise_g)
+            g_loss = criterion(discriminator(fake_samples_g), real_labels)
+            g_loss.backward()
             optimizer_G.step()
 
         # Track progress every 'print_interval' epochs
@@ -1631,34 +1664,176 @@ def train_gan_for_class(X_minority, input_dim, label, epochs=5000, batch_size=32
 
 # Generate synthetic samples using the trained generator
 def generate_synthetic_samples(generator, n_samples):
-    noise = torch.randn(n_samples, 100, device=device)
+    gen_device = next(generator.parameters()).device
+    noise = torch.randn(n_samples, 100, device=gen_device)
     synthetic_samples = generator(noise).detach().cpu().numpy()
     return synthetic_samples
 
 # Main pipeline function
-def balance_data_with_gan(X, y):
+def balance_data_with_gan(X, y, plot_gan=False, gan_plot_samples=16, exclude_most_frequent=True, skip_label=None):
     unique_labels = np.unique(y)
     label_counts = Counter(y)
     
     # Find the maximum count (for the majority class)
     max_count = max(label_counts.values())
     
+    # Scale features to [-1, 1] to match Generator tanh output
+    try:
+        from sklearn.preprocessing import MinMaxScaler
+        scaler = MinMaxScaler(feature_range=(-1, 1))
+        X = X.astype(np.float32)
+        X_scaled = scaler.fit_transform(X)
+    except Exception as _:
+        scaler = None
+        X_scaled = X
+    
     X_balanced = X.copy()
     y_balanced = y.copy()
 
+    # Identify the most frequent label (often the collapsed 'other')
+    majority_label = max(label_counts, key=label_counts.get)
+
     for label in unique_labels:
-        X_class = X[y == label]  # Extract samples for the current class
+        if skip_label is not None and label == skip_label:
+            # Do not synthesize for the explicitly skipped label
+            continue
+        X_class = X_scaled[y == label]  # Extract scaled samples for the current class
         n_class_samples = len(X_class)
         
         if n_class_samples < max_count:
             n_synthetic_samples = max_count - n_class_samples
+            
+            # Optionally skip GAN synthesis for the majority label (heterogeneous 'other')
+            if exclude_most_frequent and label == majority_label:
+                continue
             
             # Train a GAN for the current class
             generator = train_gan_for_class(X_class, label=label, input_dim=X.shape[1], epochs=5000)
             
             # Generate synthetic samples
             synthetic_samples = generate_synthetic_samples(generator, n_synthetic_samples)
-            synthetic_samples = synthetic_samples
+            # Map GAN outputs back to original feature space if scaled
+            if scaler is not None:
+                synthetic_samples = scaler.inverse_transform(synthetic_samples)
+            
+            # Optional visualization of GAN vs Real samples
+            if plot_gan and gan_plot_samples > 0:
+                try:
+                    import math
+                    n_plot = min(gan_plot_samples, max(1, n_class_samples))
+                    # Draw real samples
+                    replace_flag = n_class_samples < n_plot
+                    real_idx = np.random.choice(n_class_samples, n_plot, replace=replace_flag)
+                    real_samples_plot = X_class[real_idx]
+                    # Draw GAN samples
+                    gan_samples_plot = generate_synthetic_samples(generator, n_plot)
+                    if scaler is not None:
+                        gan_samples_plot = scaler.inverse_transform(gan_samples_plot)
+
+                    # If using a VAE (e.g., procgen/atari), decode latents for visualization
+                    decoded_real = None
+                    decoded_gan = None
+                    if 'args' in globals() and getattr(args, 'vae', False):
+                        try:
+                            if ("procgen" in args.env_id) or ("atari" in args.env_id):
+                                vae_path = args.vae_path if getattr(args, 'vae_path', None) else f"vae_models/{args.env_id}/model.pth"
+                                vae_model = VAE_procgen(3, args.vae_latent_shape, 64, 64).to(device)
+                                vae_model.load_state_dict(torch.load(vae_path, map_location=device))
+                                vae_model.eval()
+                                with torch.no_grad():
+                                    real_lat = torch.tensor(real_samples_plot, dtype=torch.float32, device=device)
+                                    gan_lat = torch.tensor(gan_samples_plot, dtype=torch.float32, device=device)
+                                    real_dec = vae_model.decoder(real_lat).detach().cpu().numpy()
+                                    gan_dec = vae_model.decoder(gan_lat).detach().cpu().numpy()
+                                # Expect (N, C, H, W); convert to (N, H, W, C)
+                                if real_dec.ndim == 4 and real_dec.shape[1] in (1, 3):
+                                    decoded_real = np.transpose(real_dec, (0, 2, 3, 1))
+                                else:
+                                    decoded_real = real_dec
+                                if gan_dec.ndim == 4 and gan_dec.shape[1] in (1, 3):
+                                    decoded_gan = np.transpose(gan_dec, (0, 2, 3, 1))
+                                else:
+                                    decoded_gan = gan_dec
+                        except Exception as _:
+                            decoded_real = None
+                            decoded_gan = None
+
+                    def infer_image(arr_1d):
+                        L = arr_1d.shape[-1]
+                        if L == 49:
+                            return arr_1d.reshape(7, 7)
+                        s = int(math.isqrt(L))
+                        if s * s == L:
+                            return arr_1d.reshape(s, s)
+                        # Try RGB
+                        if L % 3 == 0:
+                            Lc = L // 3
+                            s3 = int(math.isqrt(Lc))
+                            if s3 * s3 * 3 == L:
+                                return arr_1d.reshape(s3, s3, 3)
+                        # Fallback to a row vector heatmap
+                        return arr_1d.reshape(1, L)
+
+                    def normalize_for_plot(img):
+                        img = img.astype(np.float32)
+                        img_min = np.min(img)
+                        img_max = np.max(img)
+                        if img_max - img_min < 1e-12:
+                            return np.zeros_like(img)
+                        return (img - img_min) / (img_max - img_min)
+
+                    # Helper to build a grid figure
+                    def create_grid_figure(images, title, file_suffix):
+                        grid_n = n_plot
+                        # Aim for square grid (e.g., 4x4 when 16)
+                        cols = int(math.ceil(math.sqrt(grid_n)))
+                        rows = int(math.ceil(grid_n / cols))
+                        fig, axes = plt.subplots(rows, cols, figsize=(2.5 * cols, 2.5 * rows))
+                        axes = np.atleast_2d(axes)
+                        idx = 0
+                        for r in range(rows):
+                            for c in range(cols):
+                                ax = axes[r, c]
+                                if idx < grid_n:
+                                    img = images[idx]
+                                    if img.ndim == 3 and img.shape[-1] == 1:
+                                        img = img[..., 0]
+                                    ax.imshow(img, cmap='gray' if img.ndim == 2 else None)
+                                ax.axis('off')
+                                idx += 1
+                        fig.suptitle(title, fontsize=10)
+                        plt.tight_layout()
+                        # Save to gan_viz/{env_name}
+                        try:
+                            env_name_to_use = args.env_id if 'args' in globals() and hasattr(args, 'env_id') else 'default_env'
+                            save_dir = os.path.join('gan_viz', env_name_to_use)
+                            os.makedirs(save_dir, exist_ok=True)
+                            save_name = f"label_{label}_{file_suffix}_n{grid_n}_{int(time.time())}.png"
+                            save_path = os.path.join(save_dir, save_name)
+                            fig.savefig(save_path, dpi=150, bbox_inches='tight')
+                        except Exception as save_err:
+                            print(f"Failed to save GAN viz figure for label {label} [{file_suffix}]: {save_err}")
+                        plt.show()
+                        plt.close(fig)
+
+                    # Prepare normalized images for real and GAN grids
+                    real_imgs = []
+                    gan_imgs = []
+                    for i in range(n_plot):
+                        if decoded_real is not None and decoded_gan is not None:
+                            real_img = decoded_real[i]
+                            gan_img = decoded_gan[i]
+                        else:
+                            real_img = infer_image(real_samples_plot[i])
+                            gan_img = infer_image(gan_samples_plot[i])
+                        real_imgs.append(normalize_for_plot(real_img))
+                        gan_imgs.append(normalize_for_plot(gan_img))
+
+                    # Create separate grid figures
+                    create_grid_figure(real_imgs, f"Label {label}: Real (n={n_plot})", "real_grid")
+                    create_grid_figure(gan_imgs, f"Label {label}: GAN (n={n_plot})", "gan_grid")
+                except Exception as viz_err:
+                    print(f"GAN plot failed for label {label} due to: {viz_err}")
             
             # Add synthetic samples to the dataset
             X_balanced = np.vstack((X_balanced, synthetic_samples))
@@ -1682,14 +1857,21 @@ def augment_data_pipeline(features, labels):
     
     classes_to_keep = unique[counts >= 5]
     labels = np.array(labels)
-    featuers = np.array(features)
+    features = np.array(features)
     
-    all_features, all_labels = balance_data_with_gan(features, labels)
+    if args.augment_data_type == "GAN":
+        all_features, all_labels = balance_data_with_gan(features, labels, plot_gan=args.plot_gan, gan_plot_samples=args.gan_plot_samples)
+    elif args.augment_data_type == "SMOTE":
+        from imblearn.over_sampling import SMOTE
+        over_strategy = {label: max(max_features_per_label, count) for label, count in label_counts.items()}
+        over_sampler = SMOTE(sampling_strategy=over_strategy)
+        all_features, all_labels = over_sampler.fit_resample(features, labels)
+    elif args.augment_data_type == "NONE":
+        all_features = features
+        all_labels = labels
 
     # try:
-    #     over_strategy = {label: max(max_features_per_label, count) for label, count in label_counts.items()}
-    #     over_sampler = SMOTE(sampling_strategy=over_strategy)
-    #     all_features, all_labels = over_sampler.fit_resample(features, labels)
+    #     
         
     # except:
     #     print("Error with the number of k neighbours, trying using GAN")
@@ -1733,30 +1915,77 @@ def NN_approx_init_states(clusterer, best_clusters_list, concat_fractures, obs_l
         match_obs_labels = np.ones(len(match_obs_only))
         non_match_obs_labels = np.zeros(len(non_match_obs_only))
         
+        # Skip synthesizing for the collapsed 'other'/non-match class by tagging its label
         all_obs = np.concatenate((match_obs_only, non_match_obs_only))
         all_labels = np.concatenate((match_obs_labels, non_match_obs_labels))
         
         # we now want to augment our data
-        features, labels = augment_data_pipeline(all_obs, all_labels)
-        
-        features_tensor = torch.tensor(features, dtype=torch.float32).to(device)
-        labels_tensor = torch.tensor(labels, dtype=torch.long).to(device)
-        
-        # Create a TensorDataset
-        dataset = TensorDataset(features_tensor, labels_tensor)
-        
+        # Build a balanced real-only test set (even split across labels)
+        _rng = np.random.RandomState(1)
+        all_labels_np = np.asarray(all_labels)
+        label_values = np.unique(all_labels_np)
+        idx_by_label = {lv: np.where(all_labels_np == lv)[0] for lv in label_values}
+        per_class_k = min(len(v) for v in idx_by_label.values())
+        test_indices = []
+        for lv, idxs in idx_by_label.items():
+            choose = _rng.choice(idxs, size=per_class_k, replace=False)
+            test_indices.append(choose)
+        test_indices = np.concatenate(test_indices)
+        train_mask = np.ones(len(all_obs), dtype=bool)
+        train_mask[test_indices] = False
+        X_test_np, y_test_np = all_obs[test_indices], all_labels_np[test_indices]
+        X_train_np, y_train_np = all_obs[train_mask], all_labels_np[train_mask]
+        # Choose augmentation source based on setting
+        if getattr(args, 'augment_use_full_data', False):
+            X_src, y_src = all_obs, all_labels
+        else:
+            X_src, y_src = X_train_np, y_train_np
+
+        # For GAN mode, tell the augmenter to skip the majority/other label (0)
+        if args.augment_data_type == "GAN":
+            def _gan_with_skip(X_in, y_in):
+                return balance_data_with_gan(X_in, y_in, plot_gan=args.plot_gan, gan_plot_samples=args.gan_plot_samples, skip_label=0)
+            X_all_aug, y_all_aug = _gan_with_skip(X_src, y_src)
+        else:
+            X_all_aug, y_all_aug = augment_data_pipeline(X_src, y_src)
+
+        # If augmentation used full data, exclude exact real test rows from augmented set
+        if getattr(args, 'augment_use_full_data', False):
+            test_row_set = set(map(tuple, X_test_np))
+            keep_mask = np.array([tuple(row) not in test_row_set for row in X_all_aug])
+            X_train_final = X_all_aug[keep_mask]
+            y_train_final = y_all_aug[keep_mask]
+        else:
+            X_train_final, y_train_final = X_all_aug, y_all_aug
+
+        # Build datasets
+        train_features_tensor = torch.tensor(X_train_final, dtype=torch.float32).to(device)
+        train_labels_tensor = torch.tensor(y_train_final, dtype=torch.long).to(device)
+        test_features_tensor = torch.tensor(X_test_np, dtype=torch.float32).to(device)
+        test_labels_tensor = torch.tensor(y_test_np, dtype=torch.long).to(device)
+
+        dataset_train = TensorDataset(train_features_tensor, train_labels_tensor)
+        dataset_test = TensorDataset(test_features_tensor, test_labels_tensor)
+
+        # Diagnostics: label distribution after augmentation and split (binary)
+        try:
+            import numpy as _np
+            def _counts(arr):
+                u, c = _np.unique(arr, return_counts=True)
+                return dict(zip(u.tolist(), c.tolist()))
+            print("[Init(Binary)] Train label counts:", _counts(y_train_final))
+            print("[Init(Binary)] Test  label counts:", _counts(y_test_np))
+        except Exception as _:
+            pass
+
         print("debug 1")
     
         model = DefaultInitClassifier(obs_len).to(device)
         criterion = nn.BCELoss()  # Binary Cross Entropy Loss
         optimizer = optim.Adam(model.parameters(), lr=3e-3)
         
-        train_size = int(0.8 * len(dataset))
-        test_size = len(dataset) - train_size
-        train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
-        
-        train_dataloader = DataLoader(train_dataset, batch_size=16, shuffle=True)
-        test_dataloader = DataLoader(test_dataset, batch_size=32, shuffle=False)
+        train_dataloader = DataLoader(dataset_train, batch_size=16, shuffle=True)
+        test_dataloader = DataLoader(dataset_test, batch_size=32, shuffle=False)
         
         for epoch in range(num_epochs):
             model.train()  # Set the model to training mode
@@ -1822,27 +2051,75 @@ def NN_approx_init_states(clusterer, best_clusters_list, concat_fractures, obs_l
         
         # dataset_pre_aug = TensorDataset(features_tensor_pre, labels_tensor_pre)
         
+        # Build a balanced real-only test set (even split across labels)
+        _rng = np.random.RandomState(1)
+        labels_np = np.asarray(labels)
+        label_values = np.unique(labels_np)
+        idx_by_label = {lv: np.where(labels_np == lv)[0] for lv in label_values}
+        per_class_k = min(len(v) for v in idx_by_label.values())
+        test_indices = []
+        for lv, idxs in idx_by_label.items():
+            choose = _rng.choice(idxs, size=per_class_k, replace=False)
+            test_indices.append(choose)
+        test_indices = np.concatenate(test_indices)
+        train_mask = np.ones(len(obs_only), dtype=bool)
+        train_mask[test_indices] = False
+        X_test_np, y_test_np = obs_only[test_indices], labels_np[test_indices]
+        X_train_np, y_train_np = obs_only[train_mask], labels_np[train_mask]
+
+        # Choose augmentation source based on setting
+        if getattr(args, 'augment_use_full_data', False):
+            X_src, y_src = obs_only, labels_np
+        else:
+            X_src, y_src = X_train_np, y_train_np
+
+        # For GAN mode, tell the augmenter to skip the majority/other label (last label after relabeling)
+        if args.augment_data_type == "GAN":
+            other_label = len(np.unique(labels_np)) - 1
+            def _gan_with_skip(X_in, y_in):
+                return balance_data_with_gan(X_in, y_in, plot_gan=args.plot_gan, gan_plot_samples=args.gan_plot_samples, skip_label=other_label)
+            X_all_aug, y_all_aug = _gan_with_skip(X_src, y_src)
+        else:
+            X_all_aug, y_all_aug = augment_data_pipeline(X_src, y_src)
+
+        if getattr(args, 'augment_use_full_data', False):
+            test_row_set = set(map(tuple, X_test_np))
+            keep_mask = np.array([tuple(row) not in test_row_set for row in X_all_aug])
+            X_train_aug, y_train_aug = X_all_aug[keep_mask], y_all_aug[keep_mask]
+        else:
+            X_train_aug, y_train_aug = X_all_aug, y_all_aug
+
+        features_tensor_train = torch.tensor(X_train_aug, dtype=torch.float32).to(device)
+        labels_tensor_train = torch.tensor(y_train_aug, dtype=torch.long).to(device)
+        features_tensor_test = torch.tensor(X_test_np, dtype=torch.float32).to(device)
+        labels_tensor_test = torch.tensor(y_test_np, dtype=torch.long).to(device)
         
-        features, labels = augment_data_pipeline(obs_only, labels)
-        # features = obs_only
+        dataset_train = TensorDataset(features_tensor_train, labels_tensor_train)
+        dataset_test = TensorDataset(features_tensor_test, labels_tensor_test)
         
-        features_tensor = torch.tensor(features, dtype=torch.float32).to(device)
-        labels_tensor = torch.tensor(labels, dtype=torch.long).to(device)
-        
-        dataset = TensorDataset(features_tensor, labels_tensor)
-        
-        num_classes = len(np.unique(labels))
-        
-        
-        train_size = int(0.8 * len(dataset))
-        test_size = len(dataset) - train_size
-        train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
+        # Use a stable class space equal to the full relabeled set (top-N + other)
+        desired_num_classes = len(np.unique(labels_np))
+
+        # Diagnostics: label distribution after augmentation and split (multi)
+        try:
+            import numpy as _np
+            def _counts(arr):
+                u, c = _np.unique(arr, return_counts=True)
+                return dict(zip(u.tolist(), c.tolist()))
+            print("[Init(Multi)] Train label counts:", _counts(y_train_aug))
+            print("[Init(Multi)] Test  label counts:", _counts(y_test_np))
+        except Exception as _:
+            pass
         
         from sklearn.utils.class_weight import compute_class_weight
-        class_weights = compute_class_weight(class_weight='balanced', classes=np.unique(labels), y=labels)
-        class_weights = torch.tensor(class_weights, dtype=torch.float).to(device)
+        present_classes = np.unique(y_train_aug)
+        present_weights = compute_class_weight(class_weight='balanced', classes=present_classes, y=y_train_aug)
+        # Expand weights to the full class space; unseen classes get weight 1.0
+        weights_full = np.ones(desired_num_classes, dtype=np.float32)
+        weights_full[present_classes] = present_weights.astype(np.float32)
+        class_weights = torch.tensor(weights_full, dtype=torch.float).to(device)
         
-        model = MultiClassClassifier(obs_len, num_classes).to(device)
+        model = MultiClassClassifier(obs_len, desired_num_classes).to(device)
         criterion = nn.CrossEntropyLoss(weight=class_weights, reduction='mean', label_smoothing=0.1)  # Cross Entropy Loss for multi-class classification
         # criterion = nn.CrossEntropyLoss()  # Cross Entropy Loss for multi-class classification
         optimizer = optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-5)
@@ -1853,8 +2130,8 @@ def NN_approx_init_states(clusterer, best_clusters_list, concat_fractures, obs_l
         
         
         
-        train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True)
-        test_dataloader = DataLoader(test_dataset, batch_size=128, shuffle=False)
+        train_dataloader = DataLoader(dataset_train, batch_size=128, shuffle=True)
+        test_dataloader = DataLoader(dataset_test, batch_size=128, shuffle=False)
         
         for epoch in range(num_epochs):
             model.train()  # Set the model to training mode
